@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import logging
+import os
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -44,6 +45,44 @@ from integrations.keenable_searcher import KeenableSearcher
 
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
+
+# Agnes AI (international service) is the fallback when OpenRouter fails,
+# e.g. its free daily quota is exhausted (HTTP 429). OpenAI-compatible API;
+# see https://www.agnes-ai.com/en/docs/agnes-30-flash
+AGNES_BASE_URL = "https://apihub.agnes-ai.com/v1"
+AGNES_MODEL = "agnes-3.0-flash"
+
+
+class FallbackGeneralLlm(GeneralLlm):
+    """GeneralLlm that retries on Agnes AI if the primary call fails.
+
+    The primary model stays OpenRouter's free Nemotron; only a failed
+    invoke (rate limit, quota, provider error) falls through to Agnes,
+    using AGNES_API_KEY from the environment. Without that key the
+    original error is re-raised unchanged.
+    """
+
+    async def invoke(self, *args, **kwargs):  # type: ignore[override]
+        try:
+            return await super().invoke(*args, **kwargs)
+        except Exception as primary_error:
+            agnes_key = os.getenv("AGNES_API_KEY")
+            if not agnes_key:
+                raise
+            logger.warning(
+                "Primary LLM call failed (%s); retrying on Agnes %s.",
+                primary_error,
+                AGNES_MODEL,
+            )
+            fallback = GeneralLlm(
+                model=f"openai/{AGNES_MODEL}",
+                temperature=0.3,
+                timeout=180,
+                allowed_tries=2,
+                api_base=AGNES_BASE_URL,
+                api_key=agnes_key,
+            )
+            return await fallback.invoke(*args, **kwargs)
 
 
 class FallTemplateBot2026(ForecastBot):
@@ -719,15 +758,25 @@ if __name__ == "__main__":
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
         llms={
-            "default": GeneralLlm(
+            "default": FallbackGeneralLlm(
                 model="openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
                 temperature=0.3,
                 timeout=180,
                 allowed_tries=2,
             ),
-            "summarizer": "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+            "summarizer": FallbackGeneralLlm(
+                model="openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+                temperature=0.3,
+                timeout=180,
+                allowed_tries=2,
+            ),
             "researcher": "keenable",
-            "parser": "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+            "parser": FallbackGeneralLlm(
+                model="openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+                temperature=0.3,
+                timeout=180,
+                allowed_tries=2,
+            ),
         },
     )
 
